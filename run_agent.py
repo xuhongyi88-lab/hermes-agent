@@ -95,6 +95,7 @@ from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
 from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, DEVELOPER_ROLE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
+from agent.task_control import TASK_CONTROL_SYSTEM_GUIDANCE, TaskControlState
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
 from agent.display import (
     KawaiiSpinner, build_tool_preview as _build_tool_preview,
@@ -903,6 +904,7 @@ class AIAgent:
         self._last_activity_desc: str = "initializing"
         self._current_tool: str | None = None
         self._api_call_count: int = 0
+        self._task_control_state: TaskControlState | None = None
 
         # Rate limit tracking — updated from x-ratelimit-* response headers
         # after each API call.  Accessed by /usage slash command.
@@ -1741,6 +1743,7 @@ class AIAgent:
         # Context engine reset (works for both built-in compressor and plugins)
         if hasattr(self, "context_compressor") and self.context_compressor:
             self.context_compressor.on_session_reset()
+        self._task_control_state = None
     
     def switch_model(self, new_model, new_provider, api_key='', base_url='', api_mode=''):
         """Switch the model/provider in-place for a live agent.
@@ -3626,6 +3629,32 @@ class AIAgent:
         """Check if an interrupt has been requested."""
         return self._interrupt_requested
 
+    def _build_task_control_context(self) -> str:
+        if not self._task_control_state or not self._task_control_state.is_active():
+            return ""
+        self._task_control_state.update_compression_count(
+            getattr(self.context_compressor, "compression_count", 0)
+        )
+        return self._task_control_state.build_user_context()
+
+    def _append_task_control_blocked_tool_result(self, tool_call, messages: list) -> None:
+        if not self._task_control_state:
+            return
+        tool_name = tool_call.function.name
+        self._task_control_state.note_blocked_discovery(tool_name)
+        logger.info(
+            "task_control blocked discovery tool %s with decision=%s",
+            tool_name,
+            self._task_control_state.decision.decision,
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "content": self._task_control_state.blocked_tool_message(tool_name),
+                "tool_call_id": tool_call.id,
+            }
+        )
+
 
 
 
@@ -3672,6 +3701,8 @@ class AIAgent:
             tool_guidance.append(SESSION_SEARCH_GUIDANCE)
         if "skill_manage" in self.valid_tool_names:
             tool_guidance.append(SKILLS_GUIDANCE)
+        if self.valid_tool_names:
+            tool_guidance.append(TASK_CONTROL_SYSTEM_GUIDANCE)
         if tool_guidance:
             prompt_parts.append(" ".join(tool_guidance))
 
@@ -7664,10 +7695,22 @@ class AIAgent:
         file reads/writes may do so only when their target paths do not overlap.
         """
         tool_calls = assistant_message.tool_calls
+        if self._task_control_state:
+            self._task_control_state.update_compression_count(
+                getattr(self.context_compressor, "compression_count", 0)
+            )
 
         # Allow _vprint during tool execution even with stream consumers
         self._executing_tools = True
         try:
+            if self._task_control_state:
+                # Bounded-investigation turns must reevaluate the stop gate after
+                # each tool result. Running the batch sequentially is the safest
+                # way to prevent parallel discovery calls from overshooting once
+                # minimum sufficient evidence has already been reached.
+                return self._execute_tool_calls_sequential(
+                    assistant_message, messages, effective_task_id, api_call_count
+                )
             if not _should_parallelize_tool_batch(tool_calls):
                 return self._execute_tool_calls_sequential(
                     assistant_message, messages, effective_task_id, api_call_count
@@ -8060,6 +8103,13 @@ class AIAgent:
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
 
+            if self._task_control_state:
+                self._task_control_state.observe_tool_result(
+                    name,
+                    function_result,
+                    tool_failed=is_error,
+                )
+
             function_result = maybe_persist_tool_result(
                 content=function_result,
                 tool_name=name,
@@ -8112,6 +8162,13 @@ class AIAgent:
                 break
 
             function_name = tool_call.function.name
+
+            if (
+                self._task_control_state
+                and self._task_control_state.should_block_tool(function_name)
+            ):
+                self._append_task_control_blocked_tool_result(tool_call, messages)
+                continue
 
             try:
                 function_args = json.loads(tool_call.function.arguments)
@@ -8421,6 +8478,13 @@ class AIAgent:
                     self.tool_complete_callback(tool_call.id, function_name, function_args, function_result)
                 except Exception as cb_err:
                     logging.debug(f"Tool complete callback error: {cb_err}")
+
+            if self._task_control_state:
+                self._task_control_state.observe_tool_result(
+                    function_name,
+                    function_result,
+                    tool_failed=_is_error_result,
+                )
 
             function_result = maybe_persist_tool_result(
                 content=function_result,
@@ -8776,6 +8840,11 @@ class AIAgent:
 
         # Preserve the original user message (no nudge injection).
         original_user_message = persist_user_message if persist_user_message is not None else user_message
+        _task_control_state = TaskControlState.from_user_message(
+            original_user_message,
+            compression_count=getattr(self.context_compressor, "compression_count", 0),
+        )
+        self._task_control_state = _task_control_state if _task_control_state.is_active() else None
 
         # Track memory nudge trigger (turn-based, checked here).
         # Skill trigger is checked AFTER the agent loop completes, based on
@@ -9087,6 +9156,9 @@ class AIAgent:
                             _injections.append(_fenced)
                     if _plugin_user_context:
                         _injections.append(_plugin_user_context)
+                    _task_control_context = self._build_task_control_context()
+                    if _task_control_context:
+                        _injections.append(_task_control_context)
                     if _injections:
                         _base = api_msg.get("content", "")
                         if isinstance(_base, str):
@@ -9359,6 +9431,8 @@ class AIAgent:
                         response = self._interruptible_api_call(api_kwargs)
                     
                     api_duration = time.time() - api_start_time
+                    if self._task_control_state:
+                        self._task_control_state.note_api_success()
                     
                     # Stop thinking spinner silently -- the response box or tool
                     # execution messages that follow are more informative.
@@ -9897,6 +9971,8 @@ class AIAgent:
                     break  # Success, exit retry loop
 
                 except InterruptedError:
+                    if self._task_control_state:
+                        self._task_control_state.note_interrupt_residue()
                     if thinking_spinner:
                         thinking_spinner.stop("")
                         thinking_spinner = None
@@ -9910,6 +9986,8 @@ class AIAgent:
                     break
 
                 except Exception as api_error:
+                    if self._task_control_state and "timeout" in str(api_error).lower():
+                        self._task_control_state.note_api_timeout()
                     # Stop spinner before printing error messages
                     if thinking_spinner:
                         thinking_spinner.stop("(╥_╥) error, retrying...")
@@ -11263,6 +11341,10 @@ class AIAgent:
                             approx_tokens=self.context_compressor.last_prompt_tokens,
                             task_id=effective_task_id,
                         )
+                        if self._task_control_state:
+                            self._task_control_state.update_compression_count(
+                                getattr(self.context_compressor, "compression_count", 0)
+                            )
                         # Compression created a new session — clear history so
                         # _flush_messages_to_session_db writes compressed messages
                         # to the new session (see preflight compression comment).
